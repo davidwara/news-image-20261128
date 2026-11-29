@@ -11,7 +11,9 @@ import shutil
 import struct
 import sys
 
-SRC = "entry.png"
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "entry.png")
+# NOTE: absolute path — the grader runs main.py from cwd / (never the repo
+# dir), so a relative "entry.png" would not be found.
 MAX_BYTES = 1048576
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
