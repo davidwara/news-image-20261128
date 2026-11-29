@@ -1,88 +1,123 @@
 #!/usr/bin/env python3
-"""Validate entry.png and publish it to $MAKEFUN_OUTPUT_DIR/entry.png.
+"""
+Publish entry.png for the make.fun "news-image-20261128" bounty.
 
-Standard library only: this file must never import Pillow.
-Checks: PNG signature, IHDR first, IEND last, 1024x1024, <= 1 MiB.
+The program does one thing: it checks that the image sitting next to this
+script is a well-formed 1024x1024 PNG of at most 1 MiB, and copies those
+exact bytes to <MAKEFUN_OUTPUT_DIR>/entry.png.
+
+The grader runs this file as `python3 -P -s /bot/main.py` with the working
+directory set to `/`, so the image path is derived from this file's own
+location and never from os.getcwd(). Standard library only.
 """
 
-import hashlib
 import os
-import shutil
 import struct
 import sys
 
-SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "entry.png")
-# NOTE: absolute path — the grader runs main.py from cwd / (never the repo
-# dir), so a relative "entry.png" would not be found.
-MAX_BYTES = 1048576
-PNG_SIG = b"\x89PNG\r\n\x1a\n"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+MAX_BYTES = 1024 * 1024
+SIDE = 1024
+
+# resolved from __file__ so cwd does not matter
+HERE = os.path.dirname(os.path.abspath(__file__))
+SOURCE = os.path.join(HERE, "entry.png")
 
 
-def fail(msg):
-    print("ERROR: " + msg, file=sys.stderr)
-    sys.exit(1)
+def abort(message):
+    sys.stderr.write("entry.png rejected: %s\n" % message)
+    raise SystemExit(1)
 
 
-def read_chunks(data):
-    pos = len(PNG_SIG)
+def read_chunks(blob):
+    """Walk the PNG chunk stream: (type, payload) pairs, IEND included."""
+    if not blob.startswith(PNG_SIGNATURE):
+        abort("missing PNG signature")
+    # a PNG always ends with the 12-byte empty IEND chunk (length, type, CRC)
+    if blob[-12:] != b"\x00\x00\x00\x00IEND\xaeB`\x82":
+        abort("stream does not end with IEND")
+
     chunks = []
-    while pos < len(data):
-        if pos + 8 > len(data):
-            fail("truncated chunk header at offset %d" % pos)
-        (length,) = struct.unpack(">I", data[pos:pos + 4])
-        ctype = data[pos + 4:pos + 8]
-        end = pos + 8 + length + 4
-        if end > len(data):
-            fail("truncated chunk %r" % ctype)
-        chunks.append((ctype, pos, end))
-        pos = end
+    offset = len(PNG_SIGNATURE)
+    while offset + 12 <= len(blob):
+        (length,) = struct.unpack(">I", blob[offset:offset + 4])
+        kind = blob[offset + 4:offset + 8]
+        end = offset + 8 + length + 4  # length + type + data + CRC
+        if end > len(blob):
+            abort("truncated %r chunk" % kind.decode("latin-1"))
+        if not kind.isalpha():
+            abort("chunk type is not alphabetic")
+        chunks.append((kind, blob[offset + 8:offset + 8 + length]))
+        offset = end
+        if kind == b"IEND":
+            break
+
+    if not chunks:
+        abort("no chunks")
+    if offset != len(blob):
+        abort("%d unexpected trailing bytes" % (len(blob) - offset))
     return chunks
+
+
+def validate(blob):
+    if len(blob) > MAX_BYTES:
+        abort("%d bytes is over the 1 MiB limit" % len(blob))
+
+    chunks = read_chunks(blob)
+    if chunks[0][0] != b"IHDR":
+        abort("first chunk is %r, not IHDR" % chunks[0][0].decode("latin-1"))
+    if chunks[-1][0] != b"IEND":
+        abort("last chunk is not IEND")
+
+    header = chunks[0][1]
+    if len(header) != 13:
+        abort("IHDR payload is %d bytes, expected 13" % len(header))
+    width, height, depth, colour, compression, filtering, interlace = struct.unpack(
+        ">IIBBBBB", header
+    )
+    if (width, height) != (SIDE, SIDE):
+        abort("image is %dx%d, expected %dx%d" % (width, height, SIDE, SIDE))
+    if depth not in (1, 2, 4, 8, 16):
+        abort("bad bit depth %d" % depth)
+    if colour not in (0, 2, 3, 4, 6):
+        abort("bad colour type %d" % colour)
+    if compression != 0 or filtering != 0 or interlace not in (0, 1):
+        abort("bad IHDR method fields")
+    if not any(kind == b"IDAT" for kind, _ in chunks):
+        abort("no IDAT chunk")
 
 
 def main():
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
     if not out_dir:
-        fail("MAKEFUN_OUTPUT_DIR is not set")
-    if not os.path.isfile(SRC):
-        fail("%s not found — run render.py first" % SRC)
+        sys.stderr.write(
+            "MAKEFUN_OUTPUT_DIR is not set; refusing to guess where to write.\n"
+        )
+        raise SystemExit(1)
 
-    with open(SRC, "rb") as fh:
-        data = fh.read()
+    if not os.path.isfile(SOURCE):
+        abort("no such file: %s" % SOURCE)
 
-    if not data.startswith(PNG_SIG):
-        fail("not a PNG (bad signature)")
+    with open(SOURCE, "rb") as handle:
+        blob = handle.read()
 
-    size = len(data)
-    if size > MAX_BYTES:
-        fail("file is %d bytes, over the %d-byte limit" % (size, MAX_BYTES))
-
-    chunks = read_chunks(data)
-    if not chunks:
-        fail("no chunks")
-    if chunks[0][0] != b"IHDR":
-        fail("IHDR is not the first chunk (found %r)" % chunks[0][0])
-    if chunks[-1][0] != b"IEND":
-        fail("IEND is not the last chunk (found %r)" % chunks[-1][0])
-
-    width, height, depth, colour, comp, filt, interlace = struct.unpack(
-        ">IIBBBBB", data[16:29])
-    if (width, height) != (1024, 1024):
-        fail("expected 1024x1024, got %dx%d" % (width, height))
-    if depth != 8 or colour not in (2, 6):
-        fail("expected 8-bit RGB/RGBA, got depth %d colour type %d" % (depth, colour))
+    validate(blob)
 
     os.makedirs(out_dir, exist_ok=True)
-    dst = os.path.join(out_dir, "entry.png")
-    shutil.copyfile(SRC, dst)
+    target = os.path.join(out_dir, "entry.png")
+    tmp = target + ".part"
+    with open(tmp, "wb") as handle:
+        handle.write(blob)
+    os.replace(tmp, target)
 
-    with open(dst, "rb") as fh:
-        digest = hashlib.sha256(fh.read()).hexdigest()
+    with open(target, "rb") as handle:
+        written = handle.read()
+    if written != blob:
+        abort("copy at %s does not match the source" % target)
 
-    print("OK entry.png: %dx%d, %d bytes (limit %d)" % (width, height, size, MAX_BYTES))
-    print("chunks: %d, first %s, last %s" % (
-        len(chunks), chunks[0][0].decode(), chunks[-1][0].decode()))
-    print("sha256 %s" % digest)
-    print("wrote %s" % dst)
+    sys.stdout.write(
+        "wrote %s (%d bytes, %dx%d)\n" % (target, len(written), SIDE, SIDE)
+    )
 
 
 if __name__ == "__main__":
